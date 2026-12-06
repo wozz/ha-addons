@@ -21,21 +21,19 @@ COPY --from=arm64v8/golang:1.23.4-bullseye /usr/local/go/ /usr/local/go/
 
 ENV PATH="/usr/local/go/bin:${PATH}"
 
-ARG ENVOY_VERSION=1.32.2
+ARG ENVOY_VERSION=1.40.2
 RUN git clone --branch v${ENVOY_VERSION} https://github.com/envoyproxy/envoy.git
 
-# https://github.com/envoyproxy/envoy/issues/28670
-RUN cd envoy && sed -i -e 's/envoy_dependencies_extra()/envoy_dependencies_extra(ignore_root_user_error=True)/' WORKSPACE
 
 # note: this disables a bunch of stuff that probably isn't needed to reduce binary size/compile time
 RUN --mount=type=cache,target=/root/.cache cd envoy && bazel build \
+      -c opt \
       --define tcmalloc=gperftools \
       --define hot_restart=disabled \
       --define google_grpc=disabled \
       --define signal_trace=disabled \
       --define admin_html=disabled \
       --//source/extensions/grpc_credentials/file_based_metadata:enabled=false \
-      --//source/extensions/grpc_credentials/aws_iam:enabled=false \
       --//source/extensions/health_checkers/redis:enabled=false \
       --//source/extensions/health_checkers/thrift:enabled=false \
       --//source/extensions/filters/http/aws_lambda:enabled=false \
