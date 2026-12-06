@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	cryptotls "crypto/tls"
+	"crypto/x509"
 	"encoding/json"
-	"io/ioutil"
+	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"time"
 
 	bootstrap "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
@@ -31,7 +36,18 @@ var opt = options{
 	HAPort:        8123,
 	ExposeMetrics: false,
 	OutputFile:    "/data/envoy.json",
+	SSLDir:        "/ssl",
+	SDSDir:        "/data/sds",
 }
+
+const (
+	// name of the SDS secret holding the server certificate
+	certSecretName = "server_cert"
+	// file (inside SDSDir) that Envoy reads the certificate secret from
+	certSecretFile = "server_cert.json"
+	// how often to check the certificate files for changes
+	certPollInterval = 30 * time.Second
+)
 
 type options struct {
 	Domain        string `json:"domain"`
@@ -41,6 +57,8 @@ type options struct {
 	ExposeMetrics bool   `json:"expose_metrics"`
 	RedirectHTTP  bool   `json:"redirect_http"`
 	OutputFile    string `json:"output_file"`
+	SSLDir        string `json:"ssl_dir"`
+	SDSDir        string `json:"sds_dir"`
 }
 
 func init() {
@@ -136,6 +154,25 @@ func routerFilter() *hcm.HttpFilter {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "watch-certs" {
+		watchCerts(certPollInterval)
+		return
+	}
+	generateConfig()
+}
+
+// generateConfig writes the Envoy bootstrap config and the initial
+// certificate secret that it references.
+func generateConfig() {
+	cert, key, notAfter, err := loadKeyPair()
+	if err != nil {
+		log.Fatalf("Failed to load certificate: %v", err)
+	}
+	if err := writeCertSecret(cert, key); err != nil {
+		log.Fatalf("Failed to write certificate secret: %v", err)
+	}
+	log.Printf("wrote certificate secret (expires %s)", notAfter.Format(time.RFC3339))
+
 	routes := []*route.Route{
 		{
 			Match:  prefixMatch("/"),
@@ -238,6 +275,11 @@ func main() {
 
 	// Construct the overall config
 	config := &bootstrap.Bootstrap{
+		// SDS requires a node id and cluster, even for file-based sources
+		Node: &core.Node{
+			Id:      "envoy_proxy",
+			Cluster: "homeassistant",
+		},
 		StaticResources: &bootstrap.Bootstrap_StaticResources{
 			Listeners: listeners,
 			Clusters:  clusters,
@@ -250,7 +292,7 @@ func main() {
 		log.Fatalf("Failed to marshal config to JSON: %v", err)
 	}
 
-	err = ioutil.WriteFile(opt.OutputFile, b, os.ModePerm)
+	err = os.WriteFile(opt.OutputFile, b, os.ModePerm)
 	if err != nil {
 		log.Fatalf("Failed to write config to file: %v", err)
 	}
@@ -346,23 +388,142 @@ func routeToCluster(clusterName string, routeTimeout time.Duration) *route.Route
 	}
 }
 
-func fileSource(path string) *core.DataSource {
+func inlineBytes(b []byte) *core.DataSource {
 	return &core.DataSource{
-		Specifier: &core.DataSource_Filename{
-			Filename: path,
+		Specifier: &core.DataSource_InlineBytes{
+			InlineBytes: b,
 		},
 	}
 }
 
+// tlsContext serves the certificate via file-based SDS rather than static
+// file paths, so Envoy picks up renewed certificates without a restart.
+// Envoy reloads the secret whenever certSecretFile is moved into SDSDir.
 func tlsContext() *tls.DownstreamTlsContext {
 	return &tls.DownstreamTlsContext{
 		CommonTlsContext: &tls.CommonTlsContext{
-			TlsCertificates: []*tls.TlsCertificate{
+			// require TLS 1.3; key exchange keeps Envoy's defaults, which
+			// prefer the hybrid post-quantum X25519MLKEM768 group
+			TlsParams: &tls.TlsParameters{
+				TlsMinimumProtocolVersion: tls.TlsParameters_TLSv1_3,
+			},
+			TlsCertificateSdsSecretConfigs: []*tls.SdsSecretConfig{
 				{
-					CertificateChain: fileSource("/ssl/" + opt.FullChain),
-					PrivateKey:       fileSource("/ssl/" + opt.PrivKey),
+					Name: certSecretName,
+					SdsConfig: &core.ConfigSource{
+						ResourceApiVersion: core.ApiVersion_V3,
+						ConfigSourceSpecifier: &core.ConfigSource_PathConfigSource{
+							PathConfigSource: &core.PathConfigSource{
+								Path: filepath.Join(opt.SDSDir, certSecretFile),
+								WatchedDirectory: &core.WatchedDirectory{
+									Path: opt.SDSDir,
+								},
+							},
+						},
+					},
 				},
 			},
 		},
+	}
+}
+
+// loadKeyPair reads the certificate chain and private key and checks that
+// they form a valid pair. This also catches a half-finished renewal, where
+// the new certificate has been written but the matching key has not.
+func loadKeyPair() (cert, key []byte, notAfter time.Time, err error) {
+	cert, err = os.ReadFile(filepath.Join(opt.SSLDir, opt.FullChain))
+	if err != nil {
+		return nil, nil, time.Time{}, err
+	}
+	key, err = os.ReadFile(filepath.Join(opt.SSLDir, opt.PrivKey))
+	if err != nil {
+		return nil, nil, time.Time{}, err
+	}
+	pair, err := cryptotls.X509KeyPair(cert, key)
+	if err != nil {
+		return nil, nil, time.Time{}, fmt.Errorf("invalid certificate/key pair: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil, nil, time.Time{}, fmt.Errorf("parse certificate: %w", err)
+	}
+	return cert, key, leaf.NotAfter, nil
+}
+
+// writeCertSecret writes the certificate and key inline into an SDS
+// DiscoveryResponse file, replacing the old file with an atomic rename so
+// Envoy never reads a partial file and its directory watch fires.
+func writeCertSecret(cert, key []byte) error {
+	secret := &tls.Secret{
+		Name: certSecretName,
+		Type: &tls.Secret_TlsCertificate{
+			TlsCertificate: &tls.TlsCertificate{
+				CertificateChain: inlineBytes(cert),
+				PrivateKey:       inlineBytes(key),
+			},
+		},
+	}
+	secretJSON, err := protojson.Marshal(messageToAny(secret))
+	if err != nil {
+		return err
+	}
+	// the file holds a DiscoveryResponse; build the one-field wrapper by
+	// hand to avoid pulling the gRPC-dependent discovery package
+	b, err := json.Marshal(map[string][]json.RawMessage{
+		"resources": {secretJSON},
+	})
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(opt.SDSDir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(opt.SDSDir, ".tmp-"+certSecretFile+"-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // no-op after a successful rename
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(opt.SDSDir, certSecretFile))
+}
+
+// watchCerts polls the certificate files and republishes the SDS secret
+// when they change. It polls rather than using inotify because the
+// certificate files may be rewritten in place by another add-on.
+func watchCerts(interval time.Duration) {
+	log.Printf("watching %s and %s for changes every %s",
+		filepath.Join(opt.SSLDir, opt.FullChain), filepath.Join(opt.SSLDir, opt.PrivKey), interval)
+
+	var published [sha256.Size]byte
+	var lastErr string
+	for ; ; time.Sleep(interval) {
+		cert, key, notAfter, err := loadKeyPair()
+		if err != nil {
+			// only log when the error changes, to avoid flooding the log
+			if err.Error() != lastErr {
+				log.Printf("certificate not updated, keeping current one: %v", err)
+				lastErr = err.Error()
+			}
+			continue
+		}
+		lastErr = ""
+
+		sum := sha256.Sum256(bytes.Join([][]byte{cert, key}, []byte{0}))
+		if sum == published {
+			continue
+		}
+		if err := writeCertSecret(cert, key); err != nil {
+			log.Printf("failed to write certificate secret: %v", err)
+			continue
+		}
+		published = sum
+		log.Printf("published certificate (expires %s)", notAfter.Format(time.RFC3339))
 	}
 }
