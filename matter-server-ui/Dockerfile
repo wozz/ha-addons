@@ -21,7 +21,7 @@ RUN \
         --no-update-notifier \
     && npm run build
 
-FROM alpine:3.21
+FROM alpine:3.25
 
 COPY --from=build /app/matter-server-ui/build /static
 COPY --from=gobuild /app/wsproxy /app/main
