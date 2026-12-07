@@ -1,7 +1,7 @@
 name: "Envoy Proxy"
 description: "An SSL/TLS proxy for HomeAssistant."
-version: "0.6.0"
-image: ghcr.io/wozz/ha-addons/envoy_proxy
+version: "0.7.0"
+image: ghcr.io/wozz/ha-addons/envoy_proxy-{arch}
 slug: "envoy_proxy"
 init: false
 ports:
@@ -12,6 +12,7 @@ map:
 startup: services
 arch:
   - aarch64
+  - amd64
 options:
   domain: "*"
   ssl_fullchain: "fullchain.pem"
