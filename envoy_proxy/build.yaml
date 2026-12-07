@@ -1,0 +1,7 @@
+# https://developers.home-assistant.io/docs/add-ons/configuration#add-on-dockerfile
+build_from:
+  # the official envoy images won't run on raspberry pi, so aarch64 uses a
+  # custom build (see custom_envoy/Dockerfile).
+  # see discussion here: https://github.com/envoyproxy/envoy/issues/23339
+  aarch64: "us-docker.pkg.dev/wozz-hass/public/envoyproxy:v1.40.2"
+  amd64: "envoyproxy/envoy:v1.40.2"

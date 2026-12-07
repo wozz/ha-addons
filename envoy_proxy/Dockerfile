@@ -1,3 +1,5 @@
+ARG BUILD_FROM
+
 FROM golang:1.23 as builder
 
 WORKDIR /app
@@ -5,11 +7,15 @@ COPY app/ .
 
 RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o main .
 
-# unfortunately, the default envoy images won't run on raspberry pi
-# see discussion here: https://github.com/envoyproxy/envoy/issues/23339
-# Dockerfile for this image is included in custom_envoy directory
+# base image is selected per-arch in build.yaml:
+# - aarch64: custom envoy build (see custom_envoy/Dockerfile)
+# - amd64: official envoyproxy/envoy release
 # currently: v1.40.2
-FROM us-docker.pkg.dev/wozz-hass/public/envoyproxy:v1.40.2
+FROM ${BUILD_FROM}
+
+# the official envoy image entrypoint drops privileges to the envoy user
+# unless ENVOY_UID=0; run.sh needs root to read /ssl and write /data
+ENV ENVOY_UID=0
 
 COPY --from=builder /app/main /app/main
 
